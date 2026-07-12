@@ -691,7 +691,13 @@ impl CpalMidir {
     {
         // We'll receive interlaced input samples from CPAL. These need to converted to deinterlaced
         // channels, processed, and then copied those back to an interlaced buffer for the output.
-        let buffer_size = self.config.period_size as usize;
+        //
+        // Some hosts ignore the requested period size and hand us a larger, sometimes varying,
+        // block per callback. WASAPI in shared mode is the notable offender: it delivers the
+        // device's own period (e.g. 1056 samples) regardless of what we asked for. So treat this
+        // as a *starting capacity* for our scratch buffers; the output callback grows them on
+        // demand rather than panicking when the host exceeds it.
+        let mut buffer_size = self.config.period_size as usize;
         let num_output_channels = self
             .audio_io_layout
             .main_output_channels
@@ -755,8 +761,37 @@ impl CpalMidir {
 
         // Can't borrow from `self` in the callback
         let config = self.config.clone();
+        // `AudioIOLayout` is `Copy`; grab one so the callback can rebuild the `BufferManager` if it
+        // has to grow the scratch buffers (see below).
+        let audio_io_layout = self.audio_io_layout;
         let mut num_processed_samples = 0usize;
         move |data, _info| {
+            // The host may hand us more samples than we configured (see the note on `buffer_size`).
+            // Grow our deinterleaved scratch storage and the buffer manager to fit before doing
+            // anything else. In practice this reallocates at most a couple of times before settling
+            // on the host's real period size, so it does not allocate on the steady-state path.
+            let actual_sample_count = data.len() / num_output_channels;
+            if actual_sample_count > buffer_size {
+                crate::util::permit_alloc(|| {
+                    for channel in main_io_storage.iter_mut() {
+                        channel.resize(actual_sample_count, 0.0);
+                    }
+                    for storage in aux_input_storage.iter_mut() {
+                        for channel in storage.iter_mut() {
+                            channel.resize(actual_sample_count, 0.0);
+                        }
+                    }
+                    for storage in aux_output_storage.iter_mut() {
+                        for channel in storage.iter_mut() {
+                            channel.resize(actual_sample_count, 0.0);
+                        }
+                    }
+                    buffer_manager =
+                        BufferManager::for_audio_io_layout(actual_sample_count, audio_io_layout);
+                });
+                buffer_size = actual_sample_count;
+            }
+
             let mut transport = Transport::new(config.sample_rate);
             transport.pos_samples = Some(num_processed_samples as i64);
             transport.tempo = Some(config.tempo as f64);
@@ -773,7 +808,9 @@ impl CpalMidir {
             match &mut input_rb_consumer {
                 Some(input_rb_consumer) => {
                     for channel in main_io_storage.iter_mut() {
-                        for sample in channel {
+                        // Only fill the samples the host actually asked for; the channel may have
+                        // spare capacity from an earlier, larger block.
+                        for sample in channel.iter_mut().take(actual_sample_count) {
                             loop {
                                 // Keep spinning on this if the output callback somehow outpaces the
                                 // input callback
@@ -826,12 +863,12 @@ impl CpalMidir {
             }
 
             {
-                // Even though we told CPAL that we wanted `buffer_size` samples, it may still give
-                // us fewer. If we receive more than what we configured, then this will panic.
-                let actual_sample_count = data.len() / num_output_channels;
+                // The host may give us fewer samples than our capacity, which is fine. It may also
+                // give us more, but we grew `buffer_size` to fit at the top of the callback, so this
+                // is now only a safety net.
                 assert!(
                     actual_sample_count <= buffer_size,
-                    "Received {actual_sample_count} samples, while the configured buffer size is \
+                    "Received {actual_sample_count} samples, while the buffer capacity is \
                      {buffer_size}"
                 );
                 let buffers = unsafe {
@@ -921,7 +958,7 @@ impl CpalMidir {
                 }
             }
 
-            num_processed_samples += buffer_size;
+            num_processed_samples += actual_sample_count;
         }
     }
 }
