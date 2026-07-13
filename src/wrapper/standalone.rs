@@ -75,7 +75,9 @@ pub fn nih_export_standalone_with_args<P: Plugin, Args: IntoIterator<Item = Stri
         config::BackendType::Auto => {
             let result = backend::Jack::new::<P>(config.clone()).map(|backend| {
                 nih_log!("Using the JACK backend");
-                run_wrapper::<P, _>(backend, config.clone())
+                // The backend's config has been synced to the server's sample rate and buffer size
+                let config = backend.config().clone();
+                run_wrapper::<P, _>(backend, config)
             });
 
             #[cfg(target_os = "linux")]
@@ -133,7 +135,10 @@ pub fn nih_export_standalone_with_args<P: Plugin, Args: IntoIterator<Item = Stri
             })
         }
         config::BackendType::Jack => match backend::Jack::new::<P>(config.clone()) {
-            Ok(backend) => run_wrapper::<P, _>(backend, config),
+            Ok(backend) => {
+                let config = backend.config().clone();
+                run_wrapper::<P, _>(backend, config)
+            }
             Err(err) => {
                 nih_error!("Could not initialize the JACK backend: {:#}", err);
                 false

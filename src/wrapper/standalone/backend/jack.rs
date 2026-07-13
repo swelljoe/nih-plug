@@ -66,7 +66,8 @@ impl<P: Plugin> Backend<P> for Jack {
             + Send,
     ) {
         let client = self.client.take().unwrap();
-        let buffer_size = client.buffer_size();
+        // The plugin was initialized with this as its maximum buffer size, see `Jack::new()`
+        let buffer_size = self.config.period_size;
 
         // We'll preallocate the buffers here, and then assign them to the slices belonging to the
         // JACK ports later. For consistency with the other backends we'll reuse the
@@ -116,13 +117,16 @@ impl<P: Plugin> Backend<P> for Jack {
         let midi_input = self.midi_input.clone();
         let midi_output = self.midi_output.clone();
         let process_handler = ClosureProcessHandler::new(move |client, ps| {
-            // In theory we could handle `num_frames <= buffer_size`, but JACK will never chop up
-            // buffers like that so we'll just make it easier for ourselves by not supporting that
+            // PipeWire's JACK implementation can change the buffer size on the fly. Smaller
+            // buffers are fine since the plugin and our buffer manager were sized for
+            // `buffer_size`, but larger buffers would violate the maximum buffer size the plugin
+            // was initialized with.
             let num_frames = ps.n_frames();
-            if num_frames != buffer_size {
+            if num_frames > buffer_size {
                 nih_error!(
-                    "Buffer size changed from {buffer_size} to {num_frames}. Buffer size changes \
-                     are currently not supported, aborting..."
+                    "The JACK buffer size increased from {buffer_size} to {num_frames}, which the \
+                     plugin was not initialized for. Restart with '--period-size {num_frames}', \
+                     aborting..."
                 );
                 unparker.unpark();
                 return Control::Quit;
@@ -318,10 +322,16 @@ impl<P: Plugin> Backend<P> for Jack {
 }
 
 impl Jack {
+    /// The wrapper config, synced to the sample rate and buffer size the JACK server actually
+    /// uses. The wrapper should be initialized with this config.
+    pub fn config(&self) -> &WrapperConfig {
+        &self.config
+    }
+
     /// Initialize the JACK backend. Returns an error if this failed for whatever reason. The plugin
     /// generic argument is to get the name for the client, and to know whether or not the
     /// standalone should expose JACK MIDI ports.
-    pub fn new<P: Plugin>(config: WrapperConfig) -> Result<Self> {
+    pub fn new<P: Plugin>(mut config: WrapperConfig) -> Result<Self> {
         let audio_io_layout = config.audio_io_layout_or_exit::<P>();
         let plugin_name = P::NAME.to_lowercase().replace(' ', "_");
         let (client, status) = Client::new(&plugin_name, ClientOptions::NO_START_SERVER)
@@ -329,6 +339,21 @@ impl Jack {
         if !status.is_empty() {
             anyhow::bail!("The JACK server returned an error: {status:?}");
         }
+
+        // Request the configured period size from the server. PipeWire's JACK implementation may
+        // otherwise renegotiate the buffer size after the client is activated. Whether or not the
+        // request succeeds, the plugin needs to be initialized with the values the server will
+        // actually use, so sync the config to the client.
+        if client.buffer_size() != config.period_size {
+            if let Err(err) = client.set_buffer_size(config.period_size) {
+                nih_log!(
+                    "Could not set the JACK buffer size to {}: {err}",
+                    config.period_size
+                );
+            }
+        }
+        config.period_size = client.buffer_size();
+        config.sample_rate = client.sample_rate() as f32;
 
         if config.connect_jack_inputs.is_none() && audio_io_layout.main_input_channels.is_some() {
             nih_log!(

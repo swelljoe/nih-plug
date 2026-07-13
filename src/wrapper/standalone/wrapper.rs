@@ -27,6 +27,47 @@ use crate::wrapper::util::process_wrapper;
 /// than this many parameters at a time will cause changes to get lost.
 const EVENT_QUEUE_CAPACITY: usize = 2048;
 
+/// Detect the display's DPI scale factor, used when the `--dpi-scale` option is not set. Baseview
+/// only reports the system's scale factor on macOS, so this reads `Xft.dpi` from the root window's
+/// resource database. Desktop environments set that for X11 clients (including XWayland) when
+/// display scaling is enabled. Falls back to 1.0.
+#[cfg(all(target_family = "unix", not(target_os = "macos")))]
+fn system_dpi_scale() -> f32 {
+    fn xft_dpi() -> Option<f32> {
+        use x11rb::connection::Connection;
+        use x11rb::protocol::xproto::{AtomEnum, ConnectionExt};
+
+        let (conn, screen_num) = x11rb::connect(None).ok()?;
+        let root = conn.setup().roots.get(screen_num)?.root;
+        let resources = conn
+            .get_property(
+                false,
+                root,
+                AtomEnum::RESOURCE_MANAGER,
+                AtomEnum::STRING,
+                0,
+                u32::MAX,
+            )
+            .ok()?
+            .reply()
+            .ok()?;
+        String::from_utf8_lossy(&resources.value)
+            .lines()
+            .find_map(|line| line.strip_prefix("Xft.dpi:")?.trim().parse().ok())
+    }
+
+    match xft_dpi() {
+        Some(dpi) if dpi > 0.0 => dpi / 96.0,
+        _ => 1.0,
+    }
+}
+
+/// DPI scale detection is not implemented on Windows yet.
+#[cfg(target_os = "windows")]
+fn system_dpi_scale() -> f32 {
+    1.0
+}
+
 pub struct Wrapper<P: Plugin, B: Backend<P>> {
     backend: AtomicRefCell<B>,
 
@@ -329,8 +370,10 @@ impl<P: Plugin, B: Backend<P>> Wrapper<P, B> {
                 let scaling_policy = baseview::WindowScalePolicy::SystemScaleFactor;
                 #[cfg(not(target_os = "macos"))]
                 let scaling_policy = {
-                    editor.lock().set_scale_factor(self.config.dpi_scale);
-                    baseview::WindowScalePolicy::ScaleFactor(self.config.dpi_scale as f64)
+                    let dpi_scale = self.config.dpi_scale.unwrap_or_else(system_dpi_scale);
+                    nih_log!("Using editor DPI scale factor {dpi_scale}");
+                    editor.lock().set_scale_factor(dpi_scale);
+                    baseview::WindowScalePolicy::ScaleFactor(dpi_scale as f64)
                 };
 
                 let (width, height) = editor.lock().size();
