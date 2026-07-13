@@ -23,12 +23,13 @@ pub struct WrapperConfig {
     pub audio_layout: Option<String>,
     /// The audio backend's sample rate.
     ///
-    /// This setting is ignored when using the JACK backend.
+    /// With the JACK backend the server's sample rate is used instead.
     #[clap(value_parser, short = 'r', long, default_value = "48000")]
     pub sample_rate: f32,
     /// The audio backend's period size.
     ///
-    /// This setting is ignored when using the JACK backend.
+    /// With the JACK backend this size is requested from the server, falling back to the server's
+    /// own period size if the request fails.
     #[clap(value_parser, short = 'p', long, default_value = "512")]
     pub period_size: u32,
 
@@ -77,12 +78,13 @@ pub struct WrapperConfig {
 
     /// The editor's DPI scaling factor.
     ///
-    /// This option is ignored on macOS.
+    /// If not set, then on Linux this is detected from the display's Xft.dpi setting, falling
+    /// back to 1.0. This option is ignored on macOS since the OS handles scaling there.
     //
     // Currently baseview has no way to report this to us, so we'll expose it as a command line
     // option instead.
-    #[clap(value_parser, long, default_value = "1.0")]
-    pub dpi_scale: f32,
+    #[clap(value_parser, long)]
+    pub dpi_scale: Option<f32>,
 
     /// The transport's tempo.
     #[clap(value_parser, long, default_value = "120")]
